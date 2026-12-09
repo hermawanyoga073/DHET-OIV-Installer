@@ -634,7 +634,9 @@ object OivEngine {
                             Rpf7Engine.createEmptyRpf7(tmpNested)
                         }
                         if (!Rpf7Engine.isRpf7Open(tmpNested)) {
-                            throw IllegalStateException("Nested RPF $nestedInternal terenkripsi, tidak dapat diedit.")
+                            log("[SKIP] Nested RPF $nestedInternal terenkripsi, dilewati (skip).")
+                            tmpNested.delete()
+                            continue
                         }
                         val nEntries = Rpf7Engine.listEntries(tmpNested)
                         val nUpserts = linkedMapOf<String, PayloadSource>()
