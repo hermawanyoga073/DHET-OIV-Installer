@@ -58,71 +58,309 @@ data class OivPackage(
     val warnings: List<String>
 )
 
-data class BackupRecord(
+data class MasterBackupInfo(
     val folder: File,
+    val createdDate: String,
+    val gameRoot: String,
+    val fileCount: Int,
+    val totalSize: Long
+)
+
+data class InstalledModRecord(
+    val file: File,
     val modName: String,
     val date: String,
     val gameRoot: String,
-    val entriesCount: Int,
-    val totalSize: Long
+    val createdPaths: List<String>,
+    val modifiedPaths: List<String>
 )
 
 object BackupManager {
     val BACKUP_ROOT = File("/storage/emulated/0/DHET_OIV_Backups")
+    val MASTER_DIR = File(BACKUP_ROOT, "master_ori")
+    val MASTER_FILES_DIR = File(MASTER_DIR, "files")
+    val MASTER_MANIFEST = File(MASTER_DIR, "manifest.txt")
+    val MODS_DIR = File(BACKUP_ROOT, "installed_mods")
 
-    fun listBackups(): List<BackupRecord> {
-        if (!BACKUP_ROOT.isDirectory) return emptyList()
-        return BACKUP_ROOT.listFiles()
-            ?.filter { it.isDirectory && File(it, "manifest.txt").isFile }
-            ?.sortedByDescending { it.lastModified() }
-            ?.map { dir ->
-                val lines = File(dir, "manifest.txt").readLines()
-                val modName = lines.firstOrNull { it.startsWith("MOD=") }?.substringAfter("MOD=") ?: dir.name
-                val date = lines.firstOrNull { it.startsWith("DATE=") }?.substringAfter("DATE=") ?: "-"
-                val gameRoot = lines.firstOrNull { it.startsWith("ROOT=") }?.substringAfter("ROOT=") ?: "-"
-                val entries = lines.count { it.startsWith("RESTORE|") || it.startsWith("CREATED|") }
-                val totalSz = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-                BackupRecord(dir, modName, date, gameRoot, entries, totalSz)
-            } ?: emptyList()
+    private fun normalizeAbs(path: String): String = File(path).absolutePath
+
+    private fun readMasterMap(): LinkedHashMap<String, String> {
+        val map = LinkedHashMap<String, String>()
+        if (!MASTER_MANIFEST.isFile) return map
+        MASTER_MANIFEST.readLines().forEach { line ->
+            if (line.startsWith("RESTORE|")) {
+                val p = line.split("|")
+                if (p.size >= 3) map[normalizeAbs(p[1])] = p[2]
+            }
+        }
+        return map
     }
 
-    fun restoreBackup(record: BackupRecord, log: (String) -> Unit) {
-        val manifest = File(record.folder, "manifest.txt")
-        if (!manifest.isFile) throw IllegalStateException("manifest.txt tidak ditemukan.")
-        val lines = manifest.readLines()
-        log("=== RESTORE: ${record.modName} ===")
-        for (ln in lines) {
+    fun getMasterBackup(): MasterBackupInfo? {
+        if (!MASTER_MANIFEST.isFile) return null
+        val lines = MASTER_MANIFEST.readLines()
+        var date = "-"
+        var gameRoot = ""
+        val relFiles = mutableListOf<String>()
+        for (l in lines) {
             when {
-                ln.startsWith("RESTORE|") -> {
-                    val parts = ln.split("|")
-                    if (parts.size >= 3) {
-                        val orig = File(parts[1])
-                        val bak = File(record.folder, parts[2])
-                        if (bak.isFile) {
-                            orig.parentFile?.mkdirs()
-                            bak.copyTo(orig, overwrite = true)
-                            log("[RESTORE] ${orig.name} -> ${orig.parent}")
-                        } else {
-                            log("[SKIP] File backup hilang: ${bak.name}")
-                        }
-                    }
-                }
-                ln.startsWith("CREATED|") -> {
-                    val created = File(ln.substringAfter("CREATED|"))
-                    if (created.exists()) {
-                        created.deleteRecursively()
-                        log("[HAPUS BARU] ${created.absolutePath}")
-                    }
+                l.startsWith("DATE=") -> date = l.removePrefix("DATE=")
+                l.startsWith("GAME_ROOT=") -> gameRoot = l.removePrefix("GAME_ROOT=")
+                l.startsWith("RESTORE|") -> {
+                    val p = l.split("|")
+                    if (p.size >= 3) relFiles.add(p[2])
                 }
             }
         }
-        log("[SELESAI] Restore berhasil dijalankan.")
+        if (relFiles.isEmpty()) return null
+        var totalSize = 0L
+        var validCount = 0
+        for (rf in relFiles) {
+            val f = File(MASTER_FILES_DIR, rf)
+            if (f.isFile) {
+                totalSize += f.length()
+                validCount++
+            }
+        }
+        if (validCount == 0) return null
+        return MasterBackupInfo(MASTER_DIR, date, gameRoot, validCount, totalSize)
     }
 
-    fun deleteBackup(record: BackupRecord): Boolean = record.folder.deleteRecursively()
+    fun isPathBackedUpInMaster(absPath: String): Boolean {
+        val norm = normalizeAbs(absPath)
+        val map = readMasterMap()
+        val rel = map[norm] ?: return false
+        return File(MASTER_FILES_DIR, rel).isFile
+    }
+
+    fun isPathCreatedByAnyMod(absPath: String): Boolean {
+        val norm = normalizeAbs(absPath)
+        return listInstalledMods().any { mod ->
+            mod.createdPaths.any { normalizeAbs(it).equals(norm, ignoreCase = true) }
+        }
+    }
+
+    fun backupOriginalOnce(targetFile: File, gameRoot: File, log: (String) -> Unit): Boolean {
+        if (!targetFile.isFile) return false
+        val norm = normalizeAbs(targetFile.absolutePath)
+        if (isPathBackedUpInMaster(norm)) {
+            log("[BACKUP] Lewati (ori sudah ada di Master Backup): ${targetFile.name}")
+            return false
+        }
+        if (isPathCreatedByAnyMod(norm)) {
+            log("[BACKUP] Lewati (file buatan mod, tidak dibackup): ${targetFile.name}")
+            return false
+        }
+
+        MASTER_FILES_DIR.mkdirs()
+        val rootNorm = gameRoot.absolutePath.trimEnd('/') + "/"
+        val relPath = if (norm.startsWith(rootNorm, ignoreCase = true)) {
+            norm.substring(rootNorm.length)
+        } else {
+            "ext_${norm.hashCode().toUInt()}/${targetFile.name}"
+        }
+
+        val dstFile = File(MASTER_FILES_DIR, relPath)
+        dstFile.parentFile?.mkdirs()
+
+        val needBytes = targetFile.length() + 128L * 1024L * 1024L
+        if (BACKUP_ROOT.usableSpace < needBytes) {
+            throw IllegalStateException("Ruang penyimpanan tidak cukup untuk Master Backup ${targetFile.name}.")
+        }
+
+        log("[MASTER BACKUP] Menyimpan ori: $relPath (${Rpf7Engine.formatBytes(targetFile.length())})")
+        targetFile.copyTo(dstFile, overwrite = true)
+
+        val isNewManifest = !MASTER_MANIFEST.isFile
+        if (isNewManifest) {
+            val now = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date())
+            MASTER_MANIFEST.writeText("DATE=$now
+GAME_ROOT=${gameRoot.absolutePath}
+")
+        }
+        MASTER_MANIFEST.appendText("RESTORE|$norm|$relPath
+")
+        return true
+    }
+
+    fun saveInstalledMod(
+        modName: String,
+        gameRoot: File,
+        createdPaths: List<String>,
+        modifiedPaths: List<String>
+    ): File {
+        MODS_DIR.mkdirs()
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+        val safeName = modName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40).ifBlank { "mod" }
+        val modFile = File(MODS_DIR, "${ts}_${safeName}.mod")
+        val now = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date())
+
+        val lines = mutableListOf<String>()
+        lines.add("NAME=$modName")
+        lines.add("DATE=$now")
+        lines.add("GAME_ROOT=${gameRoot.absolutePath}")
+        createdPaths.distinct().forEach { lines.add("CREATED|${normalizeAbs(it)}") }
+        modifiedPaths.distinct().forEach { lines.add("MODIFIED|${normalizeAbs(it)}") }
+        modFile.writeText(lines.joinToString("
+"))
+        return modFile
+    }
+
+    fun listInstalledMods(): List<InstalledModRecord> {
+        if (!MODS_DIR.isDirectory) return emptyList()
+        return MODS_DIR.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".mod", ignoreCase = true) }
+            ?.sortedByDescending { it.lastModified() }
+            ?.mapNotNull { f ->
+                val lines = runCatching { f.readLines() }.getOrNull() ?: return@mapNotNull null
+                val name = lines.firstOrNull { it.startsWith("NAME=") }?.removePrefix("NAME=") ?: f.nameWithoutExtension
+                val date = lines.firstOrNull { it.startsWith("DATE=") }?.removePrefix("DATE=") ?: "-"
+                val gRoot = lines.firstOrNull { it.startsWith("GAME_ROOT=") }?.removePrefix("GAME_ROOT=") ?: ""
+                val created = lines.filter { it.startsWith("CREATED|") }.map { it.removePrefix("CREATED|") }
+                val modified = lines.filter { it.startsWith("MODIFIED|") }.map { it.removePrefix("MODIFIED|") }
+                InstalledModRecord(f, name, date, gRoot, created, modified)
+            } ?: emptyList()
+    }
+
+    private fun pruneEmptyParents(startDir: File?, stopDir: File) {
+        val protectedNames = setOf("game", "mods", "update", "android", "x64", "dlcpacks", "levels", "gta5")
+        var cur = startDir
+        val stopAbs = stopDir.absolutePath.trimEnd('/')
+        while (cur != null && cur.isDirectory) {
+            val curAbs = cur.absolutePath.trimEnd('/')
+            if (curAbs.equals(stopAbs, ignoreCase = true) || !curAbs.startsWith(stopAbs, ignoreCase = true)) break
+            if (cur.name.lowercase() in protectedNames) break
+            val children = cur.listFiles()
+            if (children == null || children.isEmpty()) {
+                val parent = cur.parentFile
+                cur.delete()
+                cur = parent
+            } else {
+                break
+            }
+        }
+    }
+
+    private fun tryFallbackVanilla(absPath: String, gameRoot: File): Boolean {
+        val modsPrefix = File(gameRoot, "mods").absolutePath.trimEnd('/') + "/"
+        if (!absPath.startsWith(modsPrefix, ignoreCase = true)) return false
+        val rel = absPath.substring(modsPrefix.length)
+        val vanilla = File(gameRoot, rel)
+        return vanilla.isFile
+    }
+
+    fun uninstallMod(mod: InstalledModRecord, log: (String) -> Unit) {
+        log("=== UNINSTALL MOD: ${mod.modName} ===")
+        val gameRoot = File(mod.gameRoot.ifBlank { "/storage/emulated/0/com.thegwchr.fuzzy/files/game" })
+        val others = listInstalledMods().filter { it.file.absolutePath != mod.file.absolutePath }
+        val otherCreated = others.flatMap { it.createdPaths }.map { normalizeAbs(it).lowercase() }.toSet()
+        val otherModified = others.flatMap { it.modifiedPaths }.map { normalizeAbs(it).lowercase() }.toSet()
+        val masterMap = readMasterMap()
+
+        var deletedCount = 0
+        var restoredCount = 0
+        var sharedCount = 0
+
+        for (rawPath in mod.createdPaths) {
+            val norm = normalizeAbs(rawPath)
+            val f = File(norm)
+            if (norm.lowercase() in otherCreated || norm.lowercase() in otherModified) {
+                log("[LEWATI] ${f.name} masih dipakai mod lain.")
+                sharedCount++
+                continue
+            }
+            if (f.exists()) {
+                if (f.delete()) {
+                    log("[HAPUS] ${f.name}")
+                    deletedCount++
+                    pruneEmptyParents(f.parentFile, gameRoot)
+                }
+            }
+        }
+
+        for (rawPath in mod.modifiedPaths) {
+            val norm = normalizeAbs(rawPath)
+            val f = File(norm)
+            if (norm.lowercase() in otherModified || norm.lowercase() in otherCreated) {
+                log("[INFO] ${f.name} juga diubah oleh mod lain — pakai 'Restore Semua ke Ori' untuk reset total.")
+                sharedCount++
+                continue
+            }
+            val relBak = masterMap[norm]
+            val bakFile = if (relBak != null) File(MASTER_FILES_DIR, relBak) else null
+            if (bakFile != null && bakFile.isFile) {
+                f.parentFile?.mkdirs()
+                bakFile.copyTo(f, overwrite = true)
+                log("[RESTORE ORI] ${f.name} dikembalikan dari Master Backup.")
+                restoredCount++
+            } else if (f.exists() && tryFallbackVanilla(norm, gameRoot)) {
+                if (f.delete()) {
+                    log("[HAPUS SALINAN MOD] ${f.name} dihapus (kembali ke file ori game).")
+                    deletedCount++
+                    pruneEmptyParents(f.parentFile, gameRoot)
+                }
+            }
+        }
+
+        mod.file.delete()
+        log("[SELESAI] Uninstall '${mod.modName}': $deletedCount file dihapus, $restoredCount file ori dipulihkan" +
+            if (sharedCount > 0) ", $sharedCount file dibagi mod lain." else ".")
+    }
+
+    fun restoreMasterAll(log: (String) -> Unit) {
+        log("=== RESTORE SEMUA KE ORI ===")
+        val allMods = listInstalledMods()
+        var removedModsFiles = 0
+        for (mod in allMods) {
+            val gRoot = File(mod.gameRoot.ifBlank { "/storage/emulated/0/com.thegwchr.fuzzy/files/game" })
+            for (cp in mod.createdPaths) {
+                val f = File(cp)
+                if (f.exists() && f.delete()) {
+                    removedModsFiles++
+                    log("[HAPUS FILE MOD] ${f.name}")
+                    pruneEmptyParents(f.parentFile, gRoot)
+                }
+            }
+            mod.file.delete()
+        }
+
+        val masterMap = readMasterMap()
+        var restored = 0
+        for ((absTarget, relBak) in masterMap) {
+            val src = File(MASTER_FILES_DIR, relBak)
+            val dst = File(absTarget)
+            if (src.isFile) {
+                dst.parentFile?.mkdirs()
+                src.copyTo(dst, overwrite = true)
+                restored++
+                log("[RESTORE ORI] ${dst.name}")
+            } else {
+                log("[PERINGATAN] File cadangan hilang: $relBak")
+            }
+        }
+        log("[SELESAI] $removedModsFiles file mod dihapus, $restored file ori dipulihkan ke kondisi awal.")
+    }
+
+    fun deleteMasterBackup(): Boolean = MASTER_DIR.deleteRecursively()
+
+    fun listLegacyBackups(): List<File> {
+        if (!BACKUP_ROOT.isDirectory) return emptyList()
+        return BACKUP_ROOT.listFiles()
+            ?.filter { it.isDirectory && it.name != "master_ori" && it.name != "installed_mods" }
+            ?: emptyList()
+    }
+
+    fun deleteLegacyBackups(): Int {
+        var cnt = 0
+        for (dir in listLegacyBackups()) {
+            if (dir.deleteRecursively()) cnt++
+        }
+        return cnt
+    }
 }
 
 object OivEngine {
+    private var onVanillaCloned: ((File) -> Unit)? = null
 
     fun parseOiv(oivFile: File): OivPackage {
         val ops = mutableListOf<OivOp>()
@@ -257,44 +495,41 @@ object OivEngine {
         val workTmp = File(cacheDir, "dhet_work_${System.currentTimeMillis()}")
         workTmp.mkdirs()
 
-        val manifestLines = mutableListOf<String>()
-        val backedUpTargets = mutableSetOf<String>()
-        var backupFolder: File? = null
+        if (useModsFolder) {
+            File(gameRootDir, "mods").mkdirs()
+        }
+        val createdFiles = linkedSetOf<String>()
+        val modifiedFiles = linkedSetOf<String>()
+        val clonedFromVanilla = mutableSetOf<String>()
+        val handledTargets = mutableSetOf<String>()
 
-        if (autoBackup) {
-            val slug = pkg.metadata.name.lowercase(Locale.US)
-                .replace(Regex("[^a-z0-9]+"), "_")
-                .trim('_')
-                .ifBlank { "mod" }
-            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            backupFolder = File(BackupManager.BACKUP_ROOT, "${slug}_$ts").apply { mkdirs() }
-            manifestLines.add("MOD=${pkg.metadata.name}")
-            manifestLines.add("DATE=${SimpleDateFormat("dd-MM-yyyy HH:mm", Locale.US).format(Date())}")
-            manifestLines.add("ROOT=${gameRoot.absolutePath}")
-            log("[BACKUP] Folder backup: ${backupFolder.name}")
+        onVanillaCloned = { f -> clonedFromVanilla.add(f.absolutePath) }
+
+        if (createBackup) {
+            log("[BACKUP] Mode 1 Master Backup Ori aktif (file mod tidak akan menimpa backup).")
+        } else {
+            log("[BACKUP] Master Backup dimatikan; file mod tetap dicatat untuk Uninstall.")
         }
 
         fun backupTargetFile(targetFile: File) {
-            if (!autoBackup || backupFolder == null) return
             val key = targetFile.absolutePath
-            if (key in backedUpTargets) return
-            if (targetFile.isFile) {
-                val need = targetFile.length() + 100L * 1024L * 1024L
-                if (backupFolder.usableSpace < need) {
-                    throw IllegalStateException(
-                        "Penyimpanan tidak cukup untuk backup ${targetFile.name} " +
-                            "(butuh ${Rpf7Engine.formatBytes(targetFile.length())}, " +
-                            "sisa ${Rpf7Engine.formatBytes(backupFolder.usableSpace)})."
-                    )
-                }
-                val bakName = "${backedUpTargets.size}_${targetFile.name}"
-                log("[BACKUP] Menyalin ${targetFile.name} (${Rpf7Engine.formatBytes(targetFile.length())})...")
-                targetFile.copyTo(File(backupFolder, bakName), overwrite = true)
-                manifestLines.add("RESTORE|${targetFile.absolutePath}|$bakName")
-                backedUpTargets.add(key)
-            } else {
-                manifestLines.add("CREATED|${targetFile.absolutePath}")
-                backedUpTargets.add(key)
+            if (key in handledTargets) return
+            handledTargets.add(key)
+
+            if (!targetFile.exists() || key in clonedFromVanilla) {
+                createdFiles.add(key)
+                return
+            }
+
+            if (BackupManager.isPathCreatedByAnyMod(key)) {
+                modifiedFiles.add(key)
+                log("[BACKUP] Lewati (file hasil mod sebelumnya): ${targetFile.name}")
+                return
+            }
+
+            modifiedFiles.add(key)
+            if (createBackup) {
+                BackupManager.backupOriginalOnce(targetFile, gameRootDir, log)
             }
         }
 
@@ -441,12 +676,20 @@ object OivEngine {
                     onProgress(doneSteps.toFloat() / totalSteps.toFloat())
                 }
 
-                if (autoBackup && backupFolder != null) {
-                    File(backupFolder, "manifest.txt").writeText(manifestLines.joinToString("\n"))
-                }
+                val modLabel = pkg.metadata.name.ifBlank { pkg.file.nameWithoutExtension }
+            if (createdFiles.isNotEmpty() || modifiedFiles.isNotEmpty()) {
+                BackupManager.saveInstalledMod(
+                    modName = modLabel,
+                    gameRoot = gameRootDir,
+                    createdPaths = createdFiles.toList(),
+                    modifiedPaths = modifiedFiles.toList()
+                )
+                log("[UNINSTALL READY] Mod '$modLabel' dicatat (${createdFiles.size} file baru, ${modifiedFiles.size} file diubah).")
+            }
                 log("\n[SUKSES] ${pkg.metadata.name} berhasil dipasang!")
             }
         } finally {
+            onVanillaCloned = null
             workTmp.deleteRecursively()
         }
     }

@@ -39,11 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.dhet.oivinstaller.engine.Rpf7Engine
-import com.dhet.oivinstaller.oiv.BackupManager
-import com.dhet.oivinstaller.oiv.BackupRecord
-import com.dhet.oivinstaller.oiv.OivEngine
-import com.dhet.oivinstaller.oiv.OivOp
-import com.dhet.oivinstaller.oiv.OivPackage
+import com.dhet.oivinstaller.oiv.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -246,19 +242,9 @@ private fun OivInstallerTab(cacheDir: File) {
     val scope = rememberCoroutineScope()
     val scroll = rememberScrollState()
 
-    val fuzzy2Path = "/storage/emulated/0/com.thegwchr.fuzzy2/files/game"
-    val fuzzy173Path = "/storage/emulated/0/com.thegwchr.fuzzy/files/game"
-
-    var gameRootPath by remember {
-        mutableStateOf(
-            when {
-                File(fuzzy2Path).isDirectory -> fuzzy2Path
-                File(fuzzy173Path).isDirectory -> fuzzy173Path
-                else -> fuzzy2Path
-            }
-        )
-    }
-    var useModsFolder by remember { mutableStateOf(gameRootPath == fuzzy2Path) }
+    val defaultGamePath = "/storage/emulated/0/com.thegwchr.fuzzy/files/game"
+    var gameRootPath by remember { mutableStateOf(defaultGamePath) }
+    var useModsFolder by remember { mutableStateOf(true) }
     var autoBackup by remember { mutableStateOf(true) }
     var autoPortAndroid by remember { mutableStateOf(true) }
 
@@ -285,21 +271,13 @@ private fun OivInstallerTab(cacheDir: File) {
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
-                        selected = gameRootPath == fuzzy2Path,
-                        onClick = {
-                            gameRootPath = fuzzy2Path
-                            useModsFolder = true
-                        },
-                        label = { Text("Fuzzy 2 (1.61)") }
-                    )
-                    FilterChip(
-                        selected = gameRootPath == fuzzy173Path,
-                        onClick = {
-                            gameRootPath = fuzzy173Path
-                            useModsFolder = false
-                        },
-                        label = { Text("Fuzzy (1.73)") }
-                    )
+                    selected = gameRootPath == defaultGamePath && useModsFolder,
+                    onClick = {
+                        gameRootPath = defaultGamePath
+                        useModsFolder = true
+                    },
+                    label = { Text("Default (fuzzy/mods)", fontSize = 12.sp) }
+                )
                 }
 
                 Row(
@@ -362,7 +340,7 @@ private fun OivInstallerTab(cacheDir: File) {
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("Auto-Backup sebelum pasang", fontSize = 13.sp, color = TextMain)
-                        Text("Simpan cadangan di /DHET_OIV_Backups", fontSize = 11.sp, color = TextMuted)
+                        Text("1 Master Backup ori (file mod tidak ikut dibackup)", fontSize = 11.sp, color = TextMuted)
                     }
                     Switch(checked = autoBackup, onCheckedChange = { autoBackup = it })
                 }
@@ -561,7 +539,13 @@ private fun OivInstallerTab(cacheDir: File) {
             onDismiss = { showFolderPicker = false },
             onSelect = { dir ->
                 showFolderPicker = false
-                gameRootPath = dir.absolutePath
+                val chosen = dir
+            if (chosen.name.equals("mods", ignoreCase = true) && chosen.parentFile != null) {
+                gameRootPath = chosen.parentFile!!.absolutePath
+                useModsFolder = true
+            } else {
+                gameRootPath = chosen.absolutePath
+            }
             }
         )
     }
@@ -570,93 +554,329 @@ private fun OivInstallerTab(cacheDir: File) {
 @Composable
 private fun BackupTab() {
     val scope = rememberCoroutineScope()
-    var backups by remember { mutableStateOf(BackupManager.listBackups()) }
-    var statusLog by remember { mutableStateOf(listOf<String>()) }
-    var busy by remember { mutableStateOf(false) }
+    var masterInfo by remember { mutableStateOf(BackupManager.getMasterBackup()) }
+    var installedMods by remember { mutableStateOf(BackupManager.listInstalledMods()) }
+    var legacyCount by remember { mutableStateOf(BackupManager.listLegacyBackups().size) }
+    var isWorking by remember { mutableStateOf(false) }
+    val logs = remember { mutableStateListOf<String>() }
+
+    var confirmUninstallMod by remember { mutableStateOf<InstalledModRecord?>(null) }
+    var confirmRestoreAll by remember { mutableStateOf(false) }
+    var confirmDeleteMaster by remember { mutableStateOf(false) }
+
+    fun refreshAll() {
+        masterInfo = BackupManager.getMasterBackup()
+        installedMods = BackupManager.listInstalledMods()
+        legacyCount = BackupManager.listLegacyBackups().size
+    }
+
+    fun appendLog(msg: String) {
+        scope.launch(Dispatchers.Main) {
+            logs.add(msg)
+        }
+    }
+
+    // Dialog konfirmasi Uninstall Mod
+    confirmUninstallMod?.let { targetMod ->
+        AlertDialog(
+            onDismissRequest = { if (!isWorking) confirmUninstallMod = null },
+            containerColor = CardDark,
+            title = { Text("Uninstall Mod?", color = TextMain, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Hapus '${targetMod.modName}' (${targetMod.createdPaths.size} file baru, ${targetMod.modifiedPaths.size} file diubah)? File ori yang tidak dipakai mod lain akan dikembalikan otomatis.",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                    onClick = {
+                        val modToRun = targetMod
+                        confirmUninstallMod = null
+                        isWorking = true
+                        logs.clear()
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                BackupManager.uninstallMod(modToRun) { appendLog(it) }
+                            } catch (e: Exception) {
+                                appendLog("[ERROR] ${e.message}")
+                            } finally {
+                                withContext(Dispatchers.Main) {
+                                    refreshAll()
+                                    isWorking = false
+                                }
+                            }
+                        }
+                    }
+                ) { Text("Uninstall", color = TextMain) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUninstallMod = null }) {
+                    Text("Batal", color = TextMuted)
+                }
+            }
+        )
+    }
+
+    // Dialog konfirmasi Restore Semua ke Ori
+    if (confirmRestoreAll) {
+        AlertDialog(
+            onDismissRequest = { if (!isWorking) confirmRestoreAll = false },
+            containerColor = CardDark,
+            title = { Text("Restore Semua ke Ori?", color = TextMain, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Semua file mod yang terpasang akan dihapus dan seluruh file ori dari Master Backup akan dikembalikan ke game.",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald),
+                    onClick = {
+                        confirmRestoreAll = false
+                        isWorking = true
+                        logs.clear()
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                BackupManager.restoreMasterAll { appendLog(it) }
+                            } catch (e: Exception) {
+                                appendLog("[ERROR] ${e.message}")
+                            } finally {
+                                withContext(Dispatchers.Main) {
+                                    refreshAll()
+                                    isWorking = false
+                                }
+                            }
+                        }
+                    }
+                ) { Text("Restore Ori", color = Color(0xFF052017), fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRestoreAll = false }) {
+                    Text("Batal", color = TextMuted)
+                }
+            }
+        )
+    }
+
+    // Dialog konfirmasi Hapus Master Backup
+    if (confirmDeleteMaster) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteMaster = false },
+            containerColor = CardDark,
+            title = { Text("Hapus Master Backup?", color = TextMain, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Cadangan file ori di /DHET_OIV_Backups/master_ori akan dihapus permanen. Lanjutkan?",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                    onClick = {
+                        confirmDeleteMaster = false
+                        BackupManager.deleteMasterBackup()
+                        logs.add("[INFO] Master Backup ori telah dihapus.")
+                        refreshAll()
+                    }
+                ) { Text("Hapus", color = TextMain) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteMaster = false }) {
+                    Text("Batal", color = TextMuted)
+                }
+            }
+        )
+    }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Row(
-            Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Daftar Backup (${backups.size})", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextMain)
-            IconButton(onClick = { backups = BackupManager.listBackups() }) {
-                Icon(Icons.Filled.Refresh, contentDescription = "Refresh", tint = AccentEmerald)
-            }
+            Text("MOD TERPASANG & BACKUP", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = AccentEmerald)
+            OutlinedButton(
+                enabled = !isWorking,
+                onClick = { refreshAll() }
+            ) { Text("Refresh", fontSize = 12.sp) }
         }
 
-        if (backups.isEmpty()) {
-            Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(14.dp)) {
-                Column(Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = TextMuted, modifier = Modifier.size(40.dp))
-                    Spacer(Modifier.height(8.dp))
-                    Text("Belum ada backup tersimpan.", color = TextMuted, fontSize = 13.sp)
-                    Text("Aktifkan Auto-Backup saat install .oiv agar bisa restore 1 klik.", color = TextMuted, fontSize = 11.sp)
+        // === KARTU 1: 1 MASTER BACKUP ORI ===
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardDark),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("1 Master Backup Ori", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TextMain)
+                val info = masterInfo
+                if (info == null) {
+                    Text(
+                        "Belum ada Master Backup. Cadangan ori akan dibuat otomatis 1 kali saat pertama kali memasang mod (file mod tidak akan ikut dicadangkan).",
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                } else {
+                    Text(
+                        "Dibuat: ${info.createdDate} • ${info.fileCount} file ori • ${Rpf7Engine.formatBytes(info.totalSize)}",
+                        fontSize = 12.sp,
+                        color = AccentBlue
+                    )
+                    Text(
+                        "Lokasi: /DHET_OIV_Backups/master_ori",
+                        fontSize = 11.sp,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = !isWorking,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald),
+                            onClick = { confirmRestoreAll = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Restore Semua ke Ori", fontSize = 12.sp, color = Color(0xFF052017), fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            enabled = !isWorking,
+                            onClick = { confirmDeleteMaster = true }
+                        ) {
+                            Text("Hapus", fontSize = 12.sp, color = DangerRed)
+                        }
+                    }
                 }
-            }
-        } else {
-            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(backups, key = { it.folder.absolutePath }) { item: BackupRecord ->
-                    Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(14.dp)) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(item.modName, fontWeight = FontWeight.Bold, color = TextMain, fontSize = 15.sp)
-                            Text(
-                                "${item.date} • ${item.entriesCount} item • ${Rpf7Engine.formatBytes(item.totalSize)}",
-                                fontSize = 12.sp,
-                                color = AccentBlue
-                            )
-                            Text(item.gameRoot, fontSize = 11.sp, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = {
-                                        busy = true
-                                        statusLog = listOf("Menjalankan restore...")
-                                        scope.launch {
-                                            try {
-                                                withContext(Dispatchers.IO) {
-                                                    BackupManager.restoreBackup(item) { m ->
-                                                        scope.launch { statusLog = statusLog + m }
-                                                    }
-                                                }
-                                            } catch (t: Throwable) {
-                                                statusLog = statusLog + "[ERROR] ${t.message}"
-                                            } finally {
-                                                busy = false
-                                            }
-                                        }
-                                    },
-                                    enabled = !busy,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Restore 1 Klik", fontWeight = FontWeight.Bold)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        BackupManager.deleteBackup(item)
-                                        backups = BackupManager.listBackups()
-                                    },
-                                    enabled = !busy,
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Icon(Icons.Filled.Delete, contentDescription = "Hapus", tint = DangerRed)
-                                }
+
+                if (legacyCount > 0) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(CardElevated))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Ditemukan $legacyCount folder backup lama",
+                            fontSize = 11.sp,
+                            color = TextMuted
+                        )
+                        TextButton(
+                            enabled = !isWorking,
+                            onClick = {
+                                val n = BackupManager.deleteLegacyBackups()
+                                logs.add("[BERSIH] $n folder backup lama dihapus.")
+                                refreshAll()
                             }
+                        ) {
+                            Text("Bersihkan", fontSize = 12.sp, color = DangerRed)
                         }
                     }
                 }
             }
         }
 
-        if (statusLog.isNotEmpty()) {
-            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF090C10)), shape = RoundedCornerShape(10.dp)) {
-                Column(Modifier.fillMaxWidth().padding(10.dp)) {
-                    statusLog.takeLast(6).forEach {
-                        Text(it, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = AccentEmerald)
+        // === KARTU 2: DAFTAR MOD TERPASANG (UNINSTALL) ===
+        Text(
+            "MOD TERPASANG (${installedMods.size})",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            color = TextMuted
+        )
+
+        if (installedMods.isEmpty()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CardDark),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    "Belum ada mod yang tercatat. Mod yang dipasang lewat tab Installer akan muncul di sini lengkap dengan tombol Uninstall.",
+                    fontSize = 12.sp,
+                    color = TextMuted,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+        } else {
+            installedMods.forEach { mod ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CardDark),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f).padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                mod.modName,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = TextMain,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "${mod.date} • +${mod.createdPaths.size} file baru, ${mod.modifiedPaths.size} diubah",
+                                fontSize = 11.sp,
+                                color = TextMuted
+                            )
+                        }
+                        Button(
+                            enabled = !isWorking,
+                            colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                            onClick = { confirmUninstallMod = mod }
+                        ) {
+                            Text("Uninstall", fontSize = 12.sp, color = TextMain, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // === KARTU 3: LOG PROSES ===
+        if (logs.isNotEmpty() || isWorking) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF090C10)),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (isWorking) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = AccentEmerald)
+                            Text("Sedang memproses...", fontSize = 12.sp, color = AccentEmerald)
+                        }
+                    }
+                    logs.forEach { line ->
+                        val col = when {
+                            line.startsWith("[ERROR]") -> DangerRed
+                            line.startsWith("[SELESAI]") || line.startsWith("[RESTORE") -> AccentEmerald
+                            line.startsWith("[HAPUS") -> AccentBlue
+                            else -> Color(0xFFD0D7DE)
+                        }
+                        Text(line, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = col)
                     }
                 }
             }
