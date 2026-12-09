@@ -174,12 +174,9 @@ object BackupManager {
         val isNewManifest = !MASTER_MANIFEST.isFile
         if (isNewManifest) {
             val now = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date())
-            MASTER_MANIFEST.writeText("DATE=$now
-GAME_ROOT=${gameRoot.absolutePath}
-")
+            MASTER_MANIFEST.writeText("DATE=$now\nGAME_ROOT=${gameRoot.absolutePath}\n")
         }
-        MASTER_MANIFEST.appendText("RESTORE|$norm|$relPath
-")
+        MASTER_MANIFEST.appendText("RESTORE|$norm|$relPath\n")
         return true
     }
 
@@ -201,8 +198,7 @@ GAME_ROOT=${gameRoot.absolutePath}
         lines.add("GAME_ROOT=${gameRoot.absolutePath}")
         createdPaths.distinct().forEach { lines.add("CREATED|${normalizeAbs(it)}") }
         modifiedPaths.distinct().forEach { lines.add("MODIFIED|${normalizeAbs(it)}") }
-        modFile.writeText(lines.joinToString("
-"))
+        modFile.writeText(lines.joinToString("\n"))
         return modFile
     }
 
