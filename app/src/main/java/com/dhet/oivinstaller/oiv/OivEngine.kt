@@ -496,7 +496,7 @@ object OivEngine {
         workTmp.mkdirs()
 
         if (useModsFolder) {
-            File(gameRootDir, "mods").mkdirs()
+            File(gameRoot, "mods").mkdirs()
         }
         val createdFiles = linkedSetOf<String>()
         val modifiedFiles = linkedSetOf<String>()
@@ -505,7 +505,7 @@ object OivEngine {
 
         onVanillaCloned = { f -> clonedFromVanilla.add(f.absolutePath) }
 
-        if (createBackup) {
+        if (autoBackup) {
             log("[BACKUP] Mode 1 Master Backup Ori aktif (file mod tidak akan menimpa backup).")
         } else {
             log("[BACKUP] Master Backup dimatikan; file mod tetap dicatat untuk Uninstall.")
@@ -528,8 +528,8 @@ object OivEngine {
             }
 
             modifiedFiles.add(key)
-            if (createBackup) {
-                BackupManager.backupOriginalOnce(targetFile, gameRootDir, log)
+            if (autoBackup) {
+                BackupManager.backupOriginalOnce(targetFile, gameRoot, log)
             }
         }
 
@@ -680,7 +680,7 @@ object OivEngine {
             if (createdFiles.isNotEmpty() || modifiedFiles.isNotEmpty()) {
                 BackupManager.saveInstalledMod(
                     modName = modLabel,
-                    gameRoot = gameRootDir,
+                    gameRoot = gameRoot,
                     createdPaths = createdFiles.toList(),
                     modifiedPaths = modifiedFiles.toList()
                 )
